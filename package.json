@@ -1,0 +1,13 @@
+{
+  "name": "llamaperf-bench",
+  "version": "1.1.0",
+  "description": "Measure how fast a local model server answers: time to first token, prompt speed, generation speed, and speed at context depth. One file, no dependencies.",
+  "type": "module",
+  "bin": { "llamaperf-bench": "llamaperf-bench.mjs" },
+  "files": ["llamaperf-bench.mjs", "SPEC.md", "LICENSE"],
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node --test test/bench.test.mjs" },
+  "keywords": ["llm", "benchmark", "llama.cpp", "ollama", "vllm", "lm-studio", "tokens-per-second"],
+  "homepage": "https://llamaperf.com/agents",
+  "license": "MIT"
+}
