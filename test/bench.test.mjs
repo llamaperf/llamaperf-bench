@@ -16,7 +16,8 @@ import { fileURLToPath } from "node:url";
 const CLI = fileURLToPath(new URL("../llamaperf-bench.mjs", import.meta.url));
 const PACKAGE = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
-const TOKEN_MS = 4; // a few hundred tokens a second at most: timers are never exact
+const TOKEN_MS = 4; // the pause asked for between tokens. Timers are never exact (Windows rounds this up to about 15 ms),
+// so each fake records the speed it really streamed at and the tests compare against that.
 const PREFILL_MS = 120;
 const servers = [];
 
@@ -41,7 +42,8 @@ function fake({ usage = true, failEvery = 0, context = 0, truncateAt = 0, props 
     for await (const c of req) body += c;
     const j = JSON.parse(body);
     let promptTokens = countTokens(j.messages[0].content);
-    state.chats.push({ promptTokens, maxTokens: j.max_tokens });
+    const chat = { promptTokens, maxTokens: j.max_tokens, genTps: null };
+    state.chats.push(chat);
     if (failEvery && state.chats.length % failEvery === 0) {
       res.writeHead(500);
       return void res.end("boom");
@@ -53,10 +55,14 @@ function fake({ usage = true, failEvery = 0, context = 0, truncateAt = 0, props 
     if (truncateAt) promptTokens = Math.min(promptTokens, truncateAt);
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     await new Promise((r) => setTimeout(r, PREFILL_MS));
+    const firstAt = performance.now();
+    let lastAt = firstAt;
     for (let i = 0; i < j.max_tokens; i++) {
+      lastAt = performance.now();
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "w " } }] })}\n\n`);
       await new Promise((r) => setTimeout(r, TOKEN_MS));
     }
+    chat.genTps = ((j.max_tokens - 1) * 1000) / (lastAt - firstAt);
     if (usage) res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: promptTokens, completion_tokens: j.max_tokens } })}\n\n`);
     res.end("data: [DONE]\n\n");
   });
@@ -115,8 +121,11 @@ test("measures speed from the server's own token counts", async () => {
   assert.equal(j.model, "fake-7b", "the only listed model is used");
   assert.equal(j.results.length, 2);
   assert.equal(j.results[0].promptTokens, s.state.chats[0].promptTokens, "token counts are the server's own");
-  const ceiling = 1000 / TOKEN_MS;
-  assert.ok(j.median.genTps > ceiling * 0.4 && j.median.genTps <= ceiling * 1.05, `generation speed near ${ceiling}, got ${j.median.genTps}`);
+  const streamed = s.state.chats.slice(-j.results.length).map((c) => c.genTps);
+  j.results.forEach((result, i) => {
+    const off = Math.abs(result.genTps - streamed[i]) / streamed[i];
+    assert.ok(off < 0.15, `run ${i + 1}: the server streamed at ${streamed[i]} tokens a second, measured ${result.genTps}`);
+  });
   assert.ok(j.median.ttftMs >= PREFILL_MS && j.median.ttftMs < PREFILL_MS * 4, `time to first token near ${PREFILL_MS}, got ${j.median.ttftMs}`);
   assert.deepEqual(j.depths, [], "no depth sweep unless asked");
   assert.equal(j.server, null, "a server that does not say what it is stays unnamed");
