@@ -9,5 +9,7 @@
   "scripts": { "test": "node --test test/bench.test.mjs" },
   "keywords": ["llm", "benchmark", "llama.cpp", "ollama", "vllm", "lm-studio", "tokens-per-second"],
   "homepage": "https://llamaperf.com/agents",
+  "repository": { "type": "git", "url": "git+https://github.com/llamaperf/llamaperf-bench.git" },
+  "bugs": "https://github.com/llamaperf/llamaperf-bench/issues",
   "license": "MIT"
 }
