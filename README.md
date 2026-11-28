@@ -15,6 +15,12 @@ curl -O https://llamaperf.com/llamaperf-bench.mjs
 node llamaperf-bench.mjs --endpoint http://localhost:8080/v1
 ```
 
+Or run it from npm with no download step:
+
+```
+npx llamaperf-bench --endpoint http://localhost:8080/v1
+```
+
 Pass `--model NAME` when the server lists more than one model.
 Ollama's endpoint is `http://localhost:11434/v1`.
 
