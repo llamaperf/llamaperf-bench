@@ -12,6 +12,7 @@ import { readFileSync } from "node:fs";
 import http from "node:http";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { inflateRawSync } from "node:zlib";
 
 const CLI = fileURLToPath(new URL("../llamaperf-bench.mjs", import.meta.url));
 const PACKAGE = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
@@ -28,10 +29,10 @@ const countTokens = (prompt) => Math.round(prompt.trim().split(/\s+/).length * 1
  * as llama-server does. truncateAt: read at most this many prompt tokens and say nothing, as Ollama does.
  * props / ollamaVersion: what the server says about itself.
  */
-function fake({ usage = true, failEvery = 0, context = 0, truncateAt = 0, props = null, ollamaVersion = null } = {}) {
+function fake({ usage = true, failEvery = 0, context = 0, truncateAt = 0, props = null, ollamaVersion = null, modelId = "fake-7b" } = {}) {
   const state = { chats: [] };
   const server = http.createServer(async (req, res) => {
-    if (req.url === "/v1/models") return void res.end(JSON.stringify({ data: [{ id: "fake-7b" }] }));
+    if (req.url === "/v1/models") return void res.end(JSON.stringify({ data: [{ id: modelId }] }));
     if (req.url === "/props" && props) return void res.end(JSON.stringify(props));
     if (req.url === "/api/version" && ollamaVersion) return void res.end(JSON.stringify({ version: ollamaVersion }));
     if (req.url !== "/v1/chat/completions") {
@@ -276,4 +277,49 @@ test("--engine given by the person wins over the detected one", async () => {
   const site = await fakeSite();
   await run(["--endpoint", s.url, ...QUICK, "--submit", "--hardware", "M4 Max 128GB", "--engine", "Ollama 0.12.3 (Metal)", "--site", site.url], { LLAMAPERF_KEY: "lpk_test" });
   assert.equal(site.state.calls[0].body.params.arguments.engine, "Ollama 0.12.3 (Metal)");
+});
+
+/** What the printed link carries, and the link itself. */
+function sentByLink(out) {
+  const url = /^(\S+\/submit\/bench#r=\S+)$/m.exec(out)?.[1];
+  assert.ok(url, `no link in: ${out}`);
+  return { url, run: JSON.parse(inflateRawSync(Buffer.from(new URL(url).hash.slice(3), "base64url")).toString("utf8")) };
+}
+
+test("a finished run prints a link that carries the report, and sends nothing", async () => {
+  const s = await fake({ props: { build_info: "b6000-abc", default_generation_settings: { n_ctx: 32768 } } });
+  const site = await fakeSite();
+  const r = await run(["--endpoint", s.url, ...QUICK, "--depths", "2k", "--depth-runs", "1", "--hardware", "NVIDIA RTX 4090 24GB", "--notes", "flash attention on", "--site", site.url]);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(site.state.calls.length, 0, "printing the link makes no request");
+  const { url, run: sent } = sentByLink(r.out);
+  assert.equal(new URL(url).search, "", "nothing before the # says anything about the run");
+  assert.equal(sent.hardware, "NVIDIA RTX 4090 24GB");
+  assert.equal(sent.model, "fake-7b");
+  assert.equal(sent.engine, "llama.cpp b6000-abc");
+  assert.equal(sent.notes, "flash attention on");
+  assert.match(sent.command, /^llamaperf-bench \S+ --prompt-words 450 --max-tokens 40 --warmup 0 --runs 2$/);
+  assert.ok(r.out.startsWith(sent.output), "the link carries the report as printed");
+  assert.doesNotMatch(sent.output, /context depth/);
+});
+
+test("a model listed by its path is reported by its file name", async () => {
+  for (const [id, name] of [
+    ["/Users/someone/models/Qwen3.5-9B-Q4_K_M.gguf", "Qwen3.5-9B-Q4_K_M.gguf"],
+    ["C:\\Users\\someone\\m\\a-7b.gguf", "a-7b.gguf"],
+    ["Qwen/Qwen3-8B", "Qwen/Qwen3-8B"],
+  ]) {
+    const s = await fake({ modelId: id });
+    const r = await run(["--endpoint", s.url, ...QUICK]);
+    assert.equal(r.code, 0, r.err);
+    const { run: sent } = sentByLink(r.out);
+    assert.equal(sent.model, name);
+    assert.doesNotMatch(r.out + JSON.stringify(sent), /someone/);
+  }
+});
+
+test("--json prints JSON and no link", async () => {
+  const s = await fake();
+  const r = await run(["--endpoint", s.url, ...QUICK, "--json"]);
+  assert.equal(JSON.parse(r.out).model, "fake-7b");
 });

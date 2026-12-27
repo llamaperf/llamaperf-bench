@@ -6,7 +6,7 @@ One file, no dependencies, Node 18 or newer.
 It times a model the way you use it: one streamed chat request at a time, through the server you already run.
 It works with llama-server, Ollama, vLLM, LM Studio, SGLang, mlx_lm.server and any other server that speaks the OpenAI chat API and reports token usage.
 
-Nothing leaves your machine unless you pass `--submit`.
+Nothing leaves your machine unless you send it.
 
 ## Run it
 
@@ -98,15 +98,20 @@ A deep prompt on a slow machine takes minutes per run.
 ## Send a result to llamaperf
 
 [llamaperf](https://llamaperf.com) collects what people measure on their own hardware, so you can look up a GPU or a Mac and see what runs on it.
-To add your run, get an agent key at https://llamaperf.com/submit/agent and pass `--submit` with your hardware.
+When the runs are done the tool prints a link and offers to open it.
+The page shows your result filled in. Check the hardware and press Send.
+You don't need an account or a key.
+
+The run is in the part of the link after the `#`, which browsers don't send to a server, so nothing is shared until you press Send.
+The hardware is filled in when your machine says what it is (an Apple silicon Mac, or one NVIDIA card). Otherwise you type it, or pass `--hardware "NVIDIA RTX 4090 24GB"`.
+
+Scripts and agents can send without a browser. Get an agent key at https://llamaperf.com/submit/agent and pass `--submit`.
 
 ```
-LLAMAPERF_KEY=lpk_... node llamaperf-bench.mjs --endpoint http://localhost:8080/v1 \
+LLAMAPERF_KEY=lpk_... npx llamaperf-bench --endpoint http://localhost:8080/v1 \
   --submit --hardware "NVIDIA RTX 4090 24GB"
 ```
 
-You name the hardware yourself.
-The tool never guesses it.
 The engine is taken from what the server reports about itself (llama-server and Ollama do), or from `--engine`.
 
 Use `--notes` to say when speculative decoding, a draft model, several GPUs or offloading to system RAM were in use.

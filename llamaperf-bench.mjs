@@ -5,14 +5,17 @@
 //
 // Works with any server that speaks the OpenAI chat API and streams usage:
 // llama-server, Ollama (/v1), vLLM, LM Studio, SGLang, mlx_lm.server.
-// No dependencies, Node 18 or newer. Nothing leaves your machine unless you pass --submit.
+// No dependencies, Node 18 or newer. Nothing leaves your machine unless you send it.
 //
 // What a run measures and what the report means is written down in SPEC.md.
 
+import { execFile, spawn } from "node:child_process";
 import http from "node:http";
 import https from "node:https";
+import readline from "node:readline/promises";
+import { deflateRawSync } from "node:zlib";
 
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 const FORMAT = "llamaperf-bench/1";
 const SITE = "https://llamaperf.com";
 
@@ -51,9 +54,14 @@ Speed at context depth (off unless --depths is given)
                       For example --depths 4k,16k,32k. The server's context window must be larger than the deepest.
   --depth-runs N      runs measured at each depth (default 3)
 
-Sending to llamaperf (off unless --submit is given)
-  --submit            send the report to llamaperf. Needs LLAMAPERF_KEY (your agent key from ${SITE}/submit/agent)
-  --hardware TEXT     required with --submit, e.g. "NVIDIA RTX 4090 24GB" or "M4 Max 128GB". Never guessed.
+Sending to llamaperf
+  When the runs are done the tool prints a link that opens your result on llamaperf, filled in. You check it there and
+  press Send. No key is needed. The run is in the part of the link after the #, which a browser never sends to a
+  server, so nothing is shared until you press Send.
+  --hardware TEXT     what the model ran on, e.g. "NVIDIA RTX 4090 24GB" or "M4 Max 128GB". Without it the link carries
+                      what this machine says it is (a Mac, or a single NVIDIA card), and you can change it on the page.
+  --submit            send straight from the terminal instead, for scripts and agents. Needs --hardware and
+                      LLAMAPERF_KEY (your agent key from ${SITE}/submit/agent)
   --engine TEXT       e.g. "llama.cpp b6000", "Ollama 0.12". Defaults to what the server reports about itself, if it does.
   --notes TEXT        say if speculative decoding, a draft model, offloading to system RAM or several GPUs were
                       in use. Silence is read as a plain run: one device, no speculation, whole model on it.
@@ -306,7 +314,7 @@ function serverLine(server) {
   return `server: ${server.engine} ${server.build}${server.contextTokens ? `, context window ${server.contextTokens} tokens` : ""}`;
 }
 
-/** The report of the measured runs. This is the text --submit sends, so it describes one kind of run only. */
+/** The report of the measured runs. This is the text that is sent, so it describes one kind of run only. */
 function formatReport(ctx, results, failures) {
   const ok = results;
   const lines = [
@@ -396,8 +404,75 @@ async function measureDepths({ args, base, headers, model, longTokens, log }) {
   return out;
 }
 
-async function submit(args, model, report, server) {
+/**
+ * The model's name for a report. llama-server lists a model by the path it was started with, and a path names the
+ * person's home folder. Only a path on disk is cut to its file name: "Qwen/Qwen3-8B" is a repository, not a path.
+ */
+const reportName = (model) => (/^(\/|~\/|[A-Za-z]:[\\/]|\\\\)/.test(model) ? model.split(/[\\/]/).filter(Boolean).pop() : model);
+
+/** What is sent with the report, whichever way it is sent. */
+function reportFields(args, model, report, server) {
   const engine = args.engine ?? (server ? `${server.engine} ${server.build}` : undefined);
+  return {
+    output: report,
+    model,
+    ...(engine ? { engine } : {}),
+    command: `llamaperf-bench ${VERSION} --prompt-words ${args.promptWords} --max-tokens ${args.maxTokens} --warmup ${args.warmup} --runs ${args.runs}`,
+    ...(args.notes ? { notes: args.notes } : {}),
+  };
+}
+
+const ask = (command, commandArgs) =>
+  new Promise((resolve) => {
+    execFile(command, commandArgs, { timeout: 5000, windowsHide: true }, (error, stdout) => resolve(error ? null : stdout.trim()));
+  });
+
+/**
+ * What this machine says it is, to fill in the hardware on the page, where the person checks it. Null unless there is
+ * one answer: a Mac with Apple silicon, or exactly one NVIDIA card. With several cards only the person knows which
+ * ones the model was on, and a server on another machine is not this hardware.
+ */
+async function readHardware(base) {
+  if (!["localhost", "127.0.0.1", "[::1]"].includes(new URL(base).hostname)) return null;
+  if (process.platform === "darwin") {
+    const [chip, bytes] = await Promise.all([ask("sysctl", ["-n", "machdep.cpu.brand_string"]), ask("sysctl", ["-n", "hw.memsize"])]);
+    const name = /^Apple (M\d.*)$/.exec(chip ?? "")?.[1];
+    return name && Number(bytes) > 0 ? `${name} ${Math.round(Number(bytes) / 2 ** 30)}GB` : null;
+  }
+  const cards = (await ask("nvidia-smi", ["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]))?.split(/\r?\n/).filter(Boolean) ?? [];
+  const card = cards.length === 1 ? /^(.+), (\d+)$/.exec(cards[0].trim()) : null;
+  if (!card) return null;
+  const maker = /^nvidia/i.test(card[1]) ? "" : "NVIDIA ";
+  return `${maker}${card[1]} ${Math.round(Number(card[2]) / 1024)}GB`;
+}
+
+/** The page that sends this run. Everything is after the #, so opening it tells the site nothing. */
+function sendUrl(site, fields) {
+  return `${site.replace(/\/+$/, "")}/submit/bench#r=${deflateRawSync(JSON.stringify(fields), { level: 9 }).toString("base64url")}`;
+}
+
+function openInBrowser(url) {
+  const [command, commandArgs] =
+    process.platform === "darwin" ? ["open", [url]]
+    : process.platform === "win32" ? ["rundll32", ["url.dll,FileProtocolHandler", url]]
+    : ["xdg-open", [url]];
+  const child = spawn(command, commandArgs, { stdio: "ignore", detached: true });
+  child.on("error", () => console.error("Could not open a browser here. Open the link above yourself."));
+  child.unref();
+}
+
+async function offerToSend(args, base, fields) {
+  const hardware = args.hardware ?? (await readHardware(base));
+  const url = sendUrl(args.site, { ...fields, ...(hardware ? { hardware } : {}) });
+  console.log(`\nNothing was sent. To add this run to llamaperf, open this link, check it and press Send:\n\n${url}\n`);
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return;
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const answer = await rl.question("Open it in your browser now? [y/N] ");
+  rl.close();
+  if (/^y(es)?$/i.test(answer.trim())) openInBrowser(url);
+}
+
+async function submit(args, fields) {
   const res = await request(`${args.site.replace(/\/+$/, "")}/api/mcp`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${process.env.LLAMAPERF_KEY}` },
@@ -407,14 +482,7 @@ async function submit(args, model, report, server) {
       method: "tools/call",
       params: {
         name: "submit_benchmark",
-        arguments: {
-          output: report,
-          hardware: args.hardware,
-          model,
-          ...(engine ? { engine } : {}),
-          command: `llamaperf-bench ${VERSION} --prompt-words ${args.promptWords} --max-tokens ${args.maxTokens} --warmup ${args.warmup} --runs ${args.runs}`,
-          ...(args.notes ? { notes: args.notes } : {}),
-        },
+        arguments: { ...fields, hardware: args.hardware },
       },
     }),
     silenceMs: 5 * 60 * 1000,
@@ -441,7 +509,7 @@ async function main() {
   if (args.submit) {
     // Check what a submission needs before spending minutes measuring.
     if (!process.env.LLAMAPERF_KEY) fail(`--submit needs your agent key in LLAMAPERF_KEY (${args.site}/submit/agent).`);
-    if (!args.hardware) fail('--submit needs --hardware, for example --hardware "NVIDIA RTX 4090 24GB". It is never guessed.');
+    if (!args.hardware) fail('--submit needs --hardware, for example --hardware "NVIDIA RTX 4090 24GB". ');
   }
   const base = args.endpoint.replace(/\/+$/, "");
   const headers = args.apiKey ? { Authorization: `Bearer ${args.apiKey}` } : {};
@@ -484,7 +552,8 @@ async function main() {
   }
 
   const workload = describeWorkload(args);
-  const ctx = { endpoint: base, model, server, workload, maxTokens: args.maxTokens, warmup: args.warmup, runs: args.runs };
+  const name = reportName(model);
+  const ctx = { endpoint: base, model: name, server, workload, maxTokens: args.maxTokens, warmup: args.warmup, runs: args.runs };
   const report = formatReport(ctx, results, failures);
 
   const longTokens = median(results.map((r) => r.promptTokens));
@@ -498,7 +567,7 @@ async function main() {
           format: FORMAT,
           version: VERSION,
           endpoint: base,
-          model,
+          model: name,
           server,
           workload: workload.name,
           promptWords: args.promptWords,
@@ -519,12 +588,13 @@ async function main() {
     console.log(report);
     if (depthReport) console.log(`\n${depthReport}`);
   }
+  const fields = reportFields(args, name, report, server);
   if (args.submit) {
     log("\nsending to llamaperf...");
-    console.log(`\n${await submit(args, model, report, server)}`);
+    console.log(`\n${await submit(args, fields)}`);
     if (depthReport) log("The depth table was not sent: llamaperf does not record it yet.");
   } else if (!args.json) {
-    console.log(`\nNothing was sent. To add this to llamaperf, rerun with --submit --hardware "<your GPU or Mac and its memory>" (see --help).`);
+    await offerToSend(args, base, fields);
   }
   if (failures.length || depths.some((d) => d.failures.length)) process.exitCode = 2;
 }
