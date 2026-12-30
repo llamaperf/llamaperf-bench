@@ -1,6 +1,6 @@
 {
   "name": "llamaperf-bench",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Measure how fast a local model server answers: time to first token, prompt speed, generation speed, and speed at context depth. One file, no dependencies.",
   "type": "module",
   "bin": { "llamaperf-bench": "llamaperf-bench.mjs" },

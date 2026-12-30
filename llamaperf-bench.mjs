@@ -15,7 +15,7 @@ import https from "node:https";
 import readline from "node:readline/promises";
 import { deflateRawSync } from "node:zlib";
 
-const VERSION = "1.2.0";
+const VERSION = "1.3.0";
 const FORMAT = "llamaperf-bench/1";
 const SITE = "https://llamaperf.com";
 
@@ -60,8 +60,9 @@ Sending to llamaperf
   server, so nothing is shared until you press Send.
   --hardware TEXT     what the model ran on, e.g. "NVIDIA RTX 4090 24GB" or "M4 Max 128GB". Without it the link carries
                       what this machine says it is (a Mac, or a single NVIDIA card), and you can change it on the page.
-  --submit            send straight from the terminal instead, for scripts and agents. Needs --hardware and
-                      LLAMAPERF_KEY (your agent key from ${SITE}/submit/agent)
+  --submit            send straight from the terminal instead, for scripts and agents. Needs --hardware.
+                      No account is needed. With LLAMAPERF_KEY set (your agent key from ${SITE}/submit/agent)
+                      the report is filed under your account, so you can edit it later.
   --engine TEXT       e.g. "llama.cpp b6000", "Ollama 0.12". Defaults to what the server reports about itself, if it does.
   --notes TEXT        say if speculative decoding, a draft model, offloading to system RAM or several GPUs were
                       in use. Silence is read as a plain run: one device, no speculation, whole model on it.
@@ -472,10 +473,16 @@ async function offerToSend(args, base, fields) {
   if (/^y(es)?$/i.test(answer.trim())) openInBrowser(url);
 }
 
+/** With a key the report belongs to its account. Without one it goes to the address that takes reports from anyone. */
 async function submit(args, fields) {
-  const res = await request(`${args.site.replace(/\/+$/, "")}/api/mcp`, {
+  const key = process.env.LLAMAPERF_KEY;
+  const res = await request(`${args.site.replace(/\/+$/, "")}${key ? "/api/mcp" : "/api/mcp/benchmark"}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${process.env.LLAMAPERF_KEY}` },
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      ...(key ? { Authorization: `Bearer ${key}` } : {}),
+    },
     body: JSON.stringify({
       jsonrpc: "2.0",
       id: 1,
@@ -508,8 +515,11 @@ async function main() {
   if (args.version) return void console.log(VERSION);
   if (args.submit) {
     // Check what a submission needs before spending minutes measuring.
-    if (!process.env.LLAMAPERF_KEY) fail(`--submit needs your agent key in LLAMAPERF_KEY (${args.site}/submit/agent).`);
     if (!args.hardware) fail('--submit needs --hardware, for example --hardware "NVIDIA RTX 4090 24GB". ');
+    const key = process.env.LLAMAPERF_KEY;
+    // Set but blank is a key that went missing (an empty CI secret), not a choice to send without an account.
+    if (key !== undefined && !key.trim()) fail("LLAMAPERF_KEY is set but empty. Give it your agent key, or unset it to send without an account.");
+    if (!key) console.error("LLAMAPERF_KEY is not set: this run will be sent without an account, so you can't edit the report afterwards.");
   }
   const base = args.endpoint.replace(/\/+$/, "");
   const headers = args.apiKey ? { Authorization: `Bearer ${args.apiKey}` } : {};

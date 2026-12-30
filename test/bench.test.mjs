@@ -92,7 +92,8 @@ function fakeSite({ sse = false } = {}) {
 
 function run(args, env = {}) {
   return new Promise((resolve) => {
-    const p = spawn(process.execPath, [CLI, ...args], { env: { ...process.env, LLAMAPERF_KEY: "", ...env } });
+    const { LLAMAPERF_KEY: _mine, ...clean } = process.env; // never a real key from the machine running the tests
+    const p = spawn(process.execPath, [CLI, ...args], { env: { ...clean, ...env } });
     let out = "";
     let err = "";
     p.stdout.on("data", (d) => (out += d));
@@ -239,10 +240,28 @@ test("--submit is checked before any time is spent measuring", async () => {
   const s = await fake();
   let r = await run(["--submit", "--endpoint", s.url]);
   assert.notEqual(r.code, 0);
-  assert.match(r.err, /LLAMAPERF_KEY/);
-  r = await run(["--submit", "--endpoint", s.url], { LLAMAPERF_KEY: "lpk_x" });
   assert.match(r.err, /--hardware/);
+  for (const blank of ["", "  "]) {
+    r = await run(["--submit", "--endpoint", s.url, "--hardware", "M4 Max 128GB"], { LLAMAPERF_KEY: blank });
+    assert.notEqual(r.code, 0);
+    assert.match(r.err, /LLAMAPERF_KEY is set but empty/);
+  }
   assert.equal(s.state.chats.length, 0);
+});
+
+test("--submit without a key sends to the address that needs no account, and says so", async () => {
+  const s = await fake();
+  const site = await fakeSite();
+  const r = await run(["--endpoint", s.url, ...QUICK, "--submit", "--hardware", "M4 Max 128GB", "--site", site.url]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /without an account/);
+  assert.match(r.out, /"status":"published"/);
+  assert.equal(site.state.calls.length, 1);
+  const call = site.state.calls[0];
+  assert.equal(call.url, "/api/mcp/benchmark");
+  assert.equal(call.authorization, undefined);
+  assert.equal(call.body.params.name, "submit_benchmark");
+  assert.equal(call.body.params.arguments.hardware, "M4 Max 128GB");
 });
 
 test("--submit sends the measured runs, the detected engine, and never the depth table", async () => {

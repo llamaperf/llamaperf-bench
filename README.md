@@ -105,12 +105,15 @@ You don't need an account or a key.
 The run is in the part of the link after the `#`, which browsers don't send to a server, so nothing is shared until you press Send.
 The hardware is filled in when your machine says what it is (an Apple silicon Mac, or one NVIDIA card). Otherwise you type it, or pass `--hardware "NVIDIA RTX 4090 24GB"`.
 
-Scripts and agents can send without a browser. Get an agent key at https://llamaperf.com/submit/agent and pass `--submit`.
+Scripts and agents can send without a browser. Pass `--submit` and say what the model ran on:
 
 ```
-LLAMAPERF_KEY=lpk_... npx llamaperf-bench --endpoint http://localhost:8080/v1 \
+npx llamaperf-bench --endpoint http://localhost:8080/v1 \
   --submit --hardware "NVIDIA RTX 4090 24GB"
 ```
+
+That needs no account either.
+To file the report under your account, so you can edit it later, put your agent key from https://llamaperf.com/submit/agent in `LLAMAPERF_KEY`.
 
 The engine is taken from what the server reports about itself (llama-server and Ollama do), or from `--engine`.
 
