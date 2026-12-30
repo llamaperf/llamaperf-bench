@@ -15,7 +15,7 @@ import https from "node:https";
 import readline from "node:readline/promises";
 import { deflateRawSync } from "node:zlib";
 
-const VERSION = "1.3.0";
+const VERSION = "1.4.0";
 const FORMAT = "llamaperf-bench/1";
 const SITE = "https://llamaperf.com";
 
@@ -67,7 +67,7 @@ Sending to llamaperf
   --notes TEXT        say if speculative decoding, a draft model, offloading to system RAM or several GPUs were
                       in use. Silence is read as a plain run: one device, no speculation, whole model on it.
   --site URL          llamaperf address (default ${SITE})
-The depth table is printed for you and is not sent: llamaperf does not record it yet.
+A depth table is sent with the report. llamaperf shows it on the report's page and never counts it in a median.
 
 What is measured, per run, over one streamed request:
   time to first token   from sending the request to the first streamed token
@@ -411,7 +411,7 @@ async function measureDepths({ args, base, headers, model, longTokens, log }) {
  */
 const reportName = (model) => (/^(\/|~\/|[A-Za-z]:[\\/]|\\\\)/.test(model) ? model.split(/[\\/]/).filter(Boolean).pop() : model);
 
-/** What is sent with the report, whichever way it is sent. */
+/** What is sent, whichever way it is sent. `report` is the text printed, with the depth table when there is one. */
 function reportFields(args, model, report, server) {
   const engine = args.engine ?? (server ? `${server.engine} ${server.build}` : undefined);
   return {
@@ -598,11 +598,10 @@ async function main() {
     console.log(report);
     if (depthReport) console.log(`\n${depthReport}`);
   }
-  const fields = reportFields(args, name, report, server);
+  const fields = reportFields(args, name, depthReport ? `${report}\n\n${depthReport}` : report, server);
   if (args.submit) {
     log("\nsending to llamaperf...");
     console.log(`\n${await submit(args, fields)}`);
-    if (depthReport) log("The depth table was not sent: llamaperf does not record it yet.");
   } else if (!args.json) {
     await offerToSend(args, base, fields);
   }

@@ -158,7 +158,7 @@ Removing a field or changing what one means takes `llamaperf-bench/2`.
 A run is sent only when the person sends it, in one of two ways.
 
 **The link.** After a run the tool prints `https://llamaperf.com/submit/bench#r=<data>`.
-The data is a JSON object, compressed with raw DEFLATE and written in base64url, with `output` (the text report), `model`, `command` and, when known, `engine`, `hardware` and `notes`.
+The data is a JSON object, compressed with raw DEFLATE and written in base64url, with `output` (the text report, followed by the depth block when `--depths` was used), `model`, `command` and, when known, `engine`, `hardware` and `notes`.
 It sits after the `#`, which browsers do not send to a server, so opening the link shares nothing.
 The page shows the run, the person checks the hardware and presses Send.
 In a terminal the tool offers to open the link.
@@ -166,9 +166,13 @@ Without `--hardware` the link carries what the machine says it is: an Apple sili
 Otherwise the page asks.
 
 **`--submit`.** For scripts and agents. It calls the `submit_benchmark` tool of llamaperf's MCP server at `https://llamaperf.com/api/mcp` with the same fields.
-It needs `--hardware` and an agent key in `LLAMAPERF_KEY`.
+It needs `--hardware`.
+Without a key it calls the same tool at `https://llamaperf.com/api/mcp/benchmark`, and the report can't be edited afterwards.
+With an agent key in `LLAMAPERF_KEY` the report belongs to that account.
 
-The depth block is not sent either way.
+The depth block goes with the report either way, since 1.4.0.
+llamaperf reads it apart from the report and shows it on the report's page, and it never enters a median.
+A depth block sent without the report above it is not a report.
 Without `--submit` the tool makes no request to anything except the model server.
 
 A model that the server lists by its path on disk is reported by its file name, because a path names the person's home folder.

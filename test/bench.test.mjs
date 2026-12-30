@@ -264,7 +264,7 @@ test("--submit without a key sends to the address that needs no account, and say
   assert.equal(call.body.params.arguments.hardware, "M4 Max 128GB");
 });
 
-test("--submit sends the measured runs, the detected engine, and never the depth table", async () => {
+test("--submit sends the measured runs, the detected engine and the depth table", async () => {
   const s = await fake({ props: { build_info: "b6000-abc", default_generation_settings: { n_ctx: 32768 } } });
   for (const sse of [false, true]) {
     const site = await fakeSite({ sse });
@@ -286,8 +286,7 @@ test("--submit sends the measured runs, the detected engine, and never the depth
     assert.match(sent.command, /^llamaperf-bench \S+ --prompt-words 450 --max-tokens 40 --warmup 0 --runs 2$/);
     assert.match(sent.output, /^workload: custom/m);
     assert.match(sent.output, /^median: /m);
-    assert.doesNotMatch(sent.output, /context depth/, "the depth table stays on the machine");
-    assert.match(r.err, /depth table was not sent/);
+    assert.match(sent.output, /^range: .*\n\nspeed at context depth: .* 1 measured run each\ndepth  runs_ok .*\n2k +1 +\d+ /m, "the depth table follows the report");
   }
 });
 
@@ -319,7 +318,8 @@ test("a finished run prints a link that carries the report, and sends nothing", 
   assert.equal(sent.notes, "flash attention on");
   assert.match(sent.command, /^llamaperf-bench \S+ --prompt-words 450 --max-tokens 40 --warmup 0 --runs 2$/);
   assert.ok(r.out.startsWith(sent.output), "the link carries the report as printed");
-  assert.doesNotMatch(sent.output, /context depth/);
+  assert.match(sent.output, /^speed at context depth: /m);
+  assert.match(sent.output, /^2k +1 +\d+ /m);
 });
 
 test("a model listed by its path is reported by its file name", async () => {

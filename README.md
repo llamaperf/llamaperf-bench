@@ -121,7 +121,7 @@ Use `--notes` to say when speculative decoding, a draft model, several GPUs or o
 A report that says nothing is read as a plain run: one device, the whole model on it.
 
 The report that is sent is the text printed on your screen, including the endpoint address.
-The depth table is printed for you and stays on your machine, because llamaperf doesn't record it yet.
+If you measured speed at context depth, that table goes with the run and shows on your report. It never counts in the site's medians.
 
 ## Options
 
