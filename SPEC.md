@@ -98,6 +98,17 @@ Before measuring, the tool asks the server what it is.
 | llama.cpp | `GET /props` | `build_info`, and `default_generation_settings.n_ctx` as the context window |
 | Ollama | `GET /api/version` | `version` |
 
+After the runs it asks what is loaded. Each part is left out when the server doesn't say, and a missing part never means "no".
+
+| Engine | Source | Reported |
+|---|---|---|
+| llama.cpp | `GET /v1/models`, `meta` | The quantization, the number of parameters and the size of the weights |
+| llama.cpp | `GET /slots`, `speculative` | Whether speculative decoding can run, and its type |
+| llama.cpp | `timings.draft_n` in each answer | The tokens drafted and accepted in the measured runs |
+| Ollama | `GET /api/ps` | The quantization, the context window, and how much of the model is outside the GPU's memory |
+
+`speculative.types` in llama-server's `/props` is not used. It is the default of a request, and says `none` on a server that was started with a draft model.
+
 A server that answers neither is reported as `server: did not say what it is`.
 Nothing is inferred from the port, the model name or the speed.
 
@@ -108,6 +119,9 @@ llamaperf-bench <version>
 endpoint: <endpoint>
 model: <model>
 server: <engine> <build>[, context window <n> tokens]
+[server's model details: <quantization>, <n>B parameters, <n> GB loaded]
+[speculative decoding, from the server: off | on (<type>), <n> tokens drafted and <n> accepted in the measured runs]
+[outside the GPU's memory, from the server: none of the model | <n> GB of the model]
 workload: standard-1 | custom (differs from standard-1: <options>)
 prompt tokens: <n>, max new tokens: <n>, warmup runs: <n>, measured runs: <n> (<n> ok, <n> failed), concurrent requests: 1
 
@@ -139,6 +153,7 @@ depth  runs_ok  prompt_tokens  ttft_ms   prompt_tps  gen_tps  gen_tps_range
 | `endpoint` | string | The endpoint measured. |
 | `model` | string | The model measured. |
 | `server` | object or null | `engine`, `build` and `contextTokens` (number or null), or null when the server did not say. |
+| `loaded` | object | `quant`, `parameters`, `bytes`, `speculative`, `speculativeMethod` and `offload`, each null when the server did not say. |
 | `workload` | string | `standard-1` or `custom`. |
 | `promptWords`, `maxTokens`, `warmup`, `runs` | number | The settings used. |
 | `results` | array | One entry per run that counted: `index`, `promptTokens`, `genTokens`, `ttftMs`, `promptTps`, `genTps`. |
@@ -146,6 +161,8 @@ depth  runs_ok  prompt_tokens  ttft_ms   prompt_tps  gen_tps  gen_tps_range
 | `median` | object | `ttftMs`, `promptTps` and `genTps` over `results`. |
 | `depthRuns` | number or null | Runs asked for at each depth, or null without `--depths`. |
 | `depths` | array | One entry per depth: `targetTokens`, `runs` and `failures` shaped like the ones above, and `median` (null when no run counted). Empty without `--depths`. |
+
+A run in which a draft proposed tokens also has `draftedTokens` and `acceptedTokens`.
 
 Figures in the JSON are not rounded.
 The text report rounds speeds to one decimal place and times to a whole millisecond.
@@ -158,15 +175,29 @@ Removing a field or changing what one means takes `llamaperf-bench/2`.
 A run is sent only when the person sends it, in one of two ways.
 
 **The link.** After a run the tool prints `https://llamaperf.com/submit/bench#r=<data>`.
-The data is a JSON object, compressed with raw DEFLATE and written in base64url, with `output` (the text report, followed by the depth block when `--depths` was used), `model`, `command` and, when known, `engine`, `hardware` and `notes`.
+The data is a JSON object, compressed with raw DEFLATE and written in base64url, with `output` (the text report, followed by the depth block when `--depths` was used), `model`, `command` and, when known, `engine`, `hardware`, `notes`, `system_ram`, `speculative` and `offload` (each `yes`, `no` or `unsure`).
+With several cards it has `cards` instead of `hardware`, a list of `name` and `used_gb`.
 It sits after the `#`, which browsers do not send to a server, so opening the link shares nothing.
-The page shows the run, the person checks the hardware and presses Send.
+The page shows the run, the person checks the hardware, answers what the server did not say and presses Send.
 In a terminal the tool offers to open the link.
-Without `--hardware` the link carries what the machine says it is: an Apple silicon Mac and its memory, or a single NVIDIA card and its memory, and only when the endpoint is on the same machine.
-Otherwise the page asks.
+Without `--hardware` the link carries what the machine says it is, and only when the endpoint is on the same machine.
+
+| System | Read from |
+|---|---|
+| Mac | `sysctl`: the Apple chip and its memory |
+| Linux | `nvidia-smi`, the kernel's list of cards in `/sys/class/drm` with AMD's memory size, and `vulkaninfo` for the names of AMD and Intel cards |
+| Windows | `nvidia-smi`, and the driver's name and memory size for AMD and Intel cards |
+
+The hardware is filled in only when there is one thing it can be.
+With several cards the page lists them and the person picks the ones that ran the model.
+A card whose name can't be read is never named, and then nothing is filled in.
+Graphics inside a processor counts only when there is no separate card, and is given as the processor and the system's memory.
+The memory installed goes with the run on Linux and Windows. No serial number, host name or user name is read.
 
 **`--submit`.** For scripts and agents. It calls the `submit_benchmark` tool of llamaperf's MCP server at `https://llamaperf.com/api/mcp` with the same fields.
-It needs `--hardware`.
+It needs the hardware, and an answer to whether speculative decoding was on and whether part of the model was outside the GPU.
+What the machine or the server says is used, and `--hardware`, `--speculative` and `--offload` give the rest.
+When one is missing it stops before measuring and names the option. When an answer contradicts the server, nothing is sent.
 Without a key it calls the same tool at `https://llamaperf.com/api/mcp/benchmark`, and the report can't be edited afterwards.
 With an agent key in `LLAMAPERF_KEY` the report belongs to that account.
 

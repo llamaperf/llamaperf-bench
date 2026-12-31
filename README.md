@@ -99,17 +99,18 @@ A deep prompt on a slow machine takes minutes per run.
 
 [llamaperf](https://llamaperf.com) collects what people measure on their own hardware, so you can look up a GPU or a Mac and see what runs on it.
 When the runs are done the tool prints a link and offers to open it.
-The page shows your result filled in. Check the hardware and press Send.
+The page shows your result filled in. Check the hardware, answer what the tool couldn't find out and press Send.
 You don't need an account or a key.
 
 The run is in the part of the link after the `#`, which browsers don't send to a server, so nothing is shared until you press Send.
-The hardware is filled in when your machine says what it is (an Apple silicon Mac, or one NVIDIA card). Otherwise you type it, or pass `--hardware "NVIDIA RTX 4090 24GB"`.
+The hardware is filled in when there is only one thing it can be: a Mac, or a PC with one NVIDIA, AMD or Intel card. On Linux, AMD and Intel cards need `vulkaninfo` to be named.
+With several cards the page lists them and you pick the ones that ran the model. You can always pass `--hardware "NVIDIA RTX 4090 24GB"` yourself.
 
-Scripts and agents can send without a browser. Pass `--submit` and say what the model ran on:
+Scripts and agents can send without a browser. Pass `--submit`, with your hardware if the tool can't read it and how the model ran if the server doesn't say:
 
 ```
 npx llamaperf-bench --endpoint http://localhost:8080/v1 \
-  --submit --hardware "NVIDIA RTX 4090 24GB"
+  --submit --hardware "NVIDIA RTX 4090 24GB" --speculative no --offload no
 ```
 
 That needs no account either.
@@ -117,8 +118,9 @@ To file the report under your account, so you can edit it later, put your agent 
 
 The engine is taken from what the server reports about itself (llama-server and Ollama do), or from `--engine`.
 
-Use `--notes` to say when speculative decoding, a draft model, several GPUs or offloading to system RAM were in use.
-A report that says nothing is read as a plain run: one device, the whole model on it.
+Two things change what a speed means: speculative decoding, and part of the model sitting in system RAM.
+llama-server says whether speculative decoding is on, and Ollama says how much of the model is outside the card. For the rest, `--speculative` and `--offload` take `yes`, `no` or `unsure`.
+The tool never assumes a plain run. With `--submit` it stops before measuring and tells you which answer is missing.
 
 The report that is sent is the text printed on your screen, including the endpoint address.
 If you measured speed at context depth, that table goes with the run and shows on your report. It never counts in the site's medians.

@@ -12,10 +12,13 @@
 import { execFile, spawn } from "node:child_process";
 import http from "node:http";
 import https from "node:https";
+import { readdirSync, readFileSync, realpathSync } from "node:fs";
+import { cpus } from "node:os";
 import readline from "node:readline/promises";
+import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
 
-const VERSION = "1.4.0";
+const VERSION = "1.5.0";
 const FORMAT = "llamaperf-bench/1";
 const SITE = "https://llamaperf.com";
 
@@ -59,13 +62,18 @@ Sending to llamaperf
   press Send. No key is needed. The run is in the part of the link after the #, which a browser never sends to a
   server, so nothing is shared until you press Send.
   --hardware TEXT     what the model ran on, e.g. "NVIDIA RTX 4090 24GB" or "M4 Max 128GB". Without it the link carries
-                      what this machine says it is (a Mac, or a single NVIDIA card), and you can change it on the page.
-  --submit            send straight from the terminal instead, for scripts and agents. Needs --hardware.
+                      what this machine says it is, and you can change it on the page. With several cards the page
+                      asks which ones ran the model.
+  --speculative ANS   yes, no or unsure: was speculative decoding on (a draft model, MTP, n-gram)? Only needed when the
+                      server doesn't say. llama-server does.
+  --offload ANS       yes, no or unsure: was part of the model in system RAM or on the CPU? Only needed when the server
+                      doesn't say. Ollama does.
+  --submit            send straight from the terminal instead, for scripts and agents. It stops before measuring when
+                      it can't tell the hardware or either answer above, and names the option to add.
                       No account is needed. With LLAMAPERF_KEY set (your agent key from ${SITE}/submit/agent)
                       the report is filed under your account, so you can edit it later.
   --engine TEXT       e.g. "llama.cpp b6000", "Ollama 0.12". Defaults to what the server reports about itself, if it does.
-  --notes TEXT        say if speculative decoding, a draft model, offloading to system RAM or several GPUs were
-                      in use. Silence is read as a plain run: one device, no speculation, whole model on it.
+  --notes TEXT        anything else worth knowing, such as a power limit or the draft model's name
   --site URL          llamaperf address (default ${SITE})
 A depth table is sent with the report. llamaperf shows it on the report's page and never counts it in a median.
 
@@ -79,7 +87,7 @@ Each prompt starts with a unique line so a prompt cache cannot serve it. A faile
 
 const VALUE_OPTIONS = new Set([
   "--endpoint", "--model", "--prompt-words", "--max-tokens", "--warmup", "--runs", "--api-key",
-  "--depths", "--depth-runs", "--hardware", "--engine", "--notes", "--site",
+  "--depths", "--depth-runs", "--hardware", "--speculative", "--offload", "--engine", "--notes", "--site",
 ]);
 const FLAG_OPTIONS = new Set(["--json", "--submit", "--help", "-h", "--version"]);
 
@@ -111,6 +119,9 @@ function parseArgs(argv) {
   for (const k of ["promptWords", "maxTokens", "warmup", "runs", "depthRuns"]) {
     out[k] = Number(out[k]);
     if (!Number.isInteger(out[k]) || out[k] < (k === "warmup" ? 0 : 1)) fail(`${dashed(k)} must be a whole number.`);
+  }
+  for (const k of ["speculative", "offload"]) {
+    if (out[k] !== undefined && !["yes", "no", "unsure"].includes(out[k])) fail(`${dashed(k)} must be yes, no or unsure.`);
   }
   out.depths = out.depths === undefined ? [] : parseDepths(out.depths);
   return out;
@@ -215,6 +226,47 @@ async function describeServer(base, headers) {
   return null;
 }
 
+/**
+ * What the server says about the model it has loaded and how it runs it. Every part is null when the server does not
+ * say, which is never the same as "no".
+ *
+ * llama-server's /props is not read for speculation: its "speculative.types" is the default of a request and says
+ * "none" on a server started with a draft model (seen on b13368). /slots says what the server can really do.
+ */
+async function describeLoaded(base, headers, server, model) {
+  const root = base.replace(/\/v1$/, "");
+  const get = (path) => getJson(`${root}${path}`, headers, 5000).catch(() => null); // switched off, or not in this version
+  const out = { parameters: null, bytes: null, quant: null, speculative: null, method: null, offload: null, contextTokens: null };
+  if (server?.engine === "llama.cpp") {
+    const [models, slots] = await Promise.all([get("/v1/models"), get("/slots")]);
+    const meta = (models?.data?.find((m) => m.id === model) ?? (models?.data?.length === 1 ? models.data[0] : null))?.meta;
+    if (meta) Object.assign(out, { parameters: positive(meta.n_params), bytes: positive(meta.size), quant: meta.ftype || null });
+    const says = Array.isArray(slots) ? slots.map((s) => s.speculative) : [];
+    if (says.length && says.every((v) => typeof v === "boolean")) out.speculative = says.some(Boolean);
+    if (out.speculative) {
+      const types = slots.map((s) => s.params?.["speculative.types"]).find((v) => typeof v === "string") ?? "";
+      out.method = types.split(",").filter((t) => t && t !== "none").join(", ") || null;
+    }
+  }
+  if (server?.engine === "Ollama") {
+    const names = [model, `${model}:latest`];
+    const loaded = (await get("/api/ps"))?.models?.find((m) => names.includes(m.name) || names.includes(m.model));
+    if (loaded) {
+      out.quant = loaded.details?.quantization_level || null;
+      out.contextTokens = positive(loaded.context_length);
+      // Bytes of the loaded model, and how many of them are in the card's memory.
+      if (positive(loaded.size) && Number.isInteger(loaded.size_vram)) {
+        out.bytes = loaded.size;
+        out.offload = loaded.size_vram < loaded.size;
+        out.offBytes = loaded.size - loaded.size_vram;
+      }
+    }
+  }
+  return out;
+}
+
+const positive = (n) => (Number.isFinite(n) && n > 0 ? n : null);
+
 function serverError(status, text) {
   let message = text.slice(0, 300);
   try {
@@ -248,6 +300,7 @@ async function streamChat({ base, headers, model, prompt, maxTokens }) {
   let firstAt = null;
   let lastAt = null;
   let usage = null;
+  let timings = null;
   let buffer = "";
   const decoder = new TextDecoder();
   for await (const chunk of res) {
@@ -267,6 +320,7 @@ async function streamChat({ base, headers, model, prompt, maxTokens }) {
       }
       if (obj.error) throw new Error(`server error: ${JSON.stringify(obj.error).slice(0, 200)}`);
       if (obj.usage) usage = obj.usage;
+      if (obj.timings) timings = obj.timings;
       const delta = obj.choices?.[0]?.delta;
       if (delta && (delta.content || delta.reasoning_content || delta.reasoning)) {
         const now = performance.now();
@@ -278,11 +332,11 @@ async function streamChat({ base, headers, model, prompt, maxTokens }) {
   if (!usage || !Number.isFinite(usage.prompt_tokens) || !Number.isFinite(usage.completion_tokens)) {
     throw new Error("the server sent no token usage; refusing to guess token counts (llama-server, Ollama, vLLM and LM Studio send it)");
   }
-  return { started, firstAt, lastAt, usage };
+  return { started, firstAt, lastAt, usage, timings };
 }
 
 async function oneRun(run) {
-  const { started, firstAt, lastAt, usage } = await streamChat(run);
+  const { started, firstAt, lastAt, usage, timings } = await streamChat(run);
   if (firstAt === null) throw new Error("no tokens streamed back");
   if (usage.completion_tokens < 16) throw new Error(`only ${usage.completion_tokens} tokens generated, too few to time`);
   const ttftMs = firstAt - started;
@@ -294,6 +348,8 @@ async function oneRun(run) {
     ttftMs,
     promptTps: usage.prompt_tokens / (ttftMs / 1000),
     genTps: (usage.completion_tokens - 1) / (decodeMs / 1000),
+    // llama-server counts the tokens a draft proposed, and leaves both out when there were none.
+    ...(timings?.draft_n > 0 ? { draftedTokens: timings.draft_n, acceptedTokens: timings.draft_n_accepted ?? null } : {}),
   };
 }
 
@@ -310,6 +366,27 @@ function describeWorkload(args) {
     : { name: "custom", line: `custom (differs from ${STANDARD.name}: ${changed.map((k) => `${dashed(k)} ${args[k]}`).join(", ")})` };
 }
 
+/** The lines about the loaded model, each one only when the server said it. */
+function loadedLines(loaded, results) {
+  const lines = [];
+  const facts = [
+    loaded.quant,
+    loaded.parameters && `${round(loaded.parameters / 1e9, 2)}B parameters`,
+    loaded.bytes && `${round(loaded.bytes / 1e9, 2)} GB loaded`,
+  ].filter(Boolean);
+  if (facts.length) lines.push(`server's model details: ${facts.join(", ")}`);
+  const drafted = results.reduce((n, r) => n + (r.draftedTokens ?? 0), 0);
+  const accepted = results.reduce((n, r) => n + (r.acceptedTokens ?? 0), 0);
+  if (loaded.speculative !== null) {
+    const how = loaded.speculative ? `on${loaded.method ? ` (${loaded.method})` : ""}, ${drafted} tokens drafted and ${accepted} accepted in the measured runs` : "off";
+    lines.push(`speculative decoding, from the server: ${how}`);
+  }
+  if (loaded.offload !== null) {
+    lines.push(`outside the GPU's memory, from the server: ${loaded.offload ? `${round(loaded.offBytes / 1e9, 2)} GB of the model` : "none of the model"}`);
+  }
+  return lines;
+}
+
 function serverLine(server) {
   if (!server) return "server: did not say what it is";
   return `server: ${server.engine} ${server.build}${server.contextTokens ? `, context window ${server.contextTokens} tokens` : ""}`;
@@ -323,6 +400,7 @@ function formatReport(ctx, results, failures) {
     `endpoint: ${ctx.endpoint}`,
     `model: ${ctx.model}`,
     serverLine(ctx.server),
+    ...loadedLines(ctx.loaded, results),
     `workload: ${ctx.workload.line}`,
     `prompt tokens: ${ok.length ? ok[0].promptTokens : "n/a"}, max new tokens: ${ctx.maxTokens}, warmup runs: ${ctx.warmup}, measured runs: ${ctx.runs} (${ok.length} ok, ${failures.length} failed), concurrent requests: 1`,
     "",
@@ -425,27 +503,152 @@ function reportFields(args, model, report, server) {
 
 const ask = (command, commandArgs) =>
   new Promise((resolve) => {
-    execFile(command, commandArgs, { timeout: 5000, windowsHide: true }, (error, stdout) => resolve(error ? null : stdout.trim()));
+    execFile(command, commandArgs, { timeout: 15_000, windowsHide: true }, (error, stdout) => resolve(error ? null : stdout.trim()));
   });
+const readFile = (path) => {
+  try {
+    return readFileSync(path, "utf8").trim();
+  } catch {
+    return null; // this machine has no such file
+  }
+};
+const listDir = (path) => {
+  try {
+    return readdirSync(path);
+  } catch {
+    return [];
+  }
+};
+
+const VENDORS = { "0x10de": "NVIDIA", "0x1002": "AMD", "0x8086": "Intel" };
+const cleanName = (name) => name.replace(/\((R|TM|C)\)/gi, "").replace(/\s+/g, " ").trim();
+/** Graphics inside a processor, by the names Windows gives them. It has no memory of its own. */
+const INTEGRATED = /Radeon (Vega \d+ )?Graphics|Radeon \d{3}M\b|Radeon 80\d0S\b|\bU?HD Graphics|\bIris\b|Arc (Graphics|1\d\d[TUV])/i;
+
+/** NVIDIA cards, on any system. Memory is null where the driver gives none, as on boards that share the system's. */
+async function nvidiaCards(run) {
+  const out = await run("nvidia-smi", ["--query-gpu=name,memory.total,memory.used", "--format=csv,noheader,nounits"]);
+  return (out ?? "").split(/\r?\n/).flatMap((line) => {
+    const m = /^(.+), ([^,]+), ([^,]+)$/.exec(line.trim());
+    if (!m) return [];
+    const gb = (text) => (/^\d+$/.test(text) ? Number(text) / 1024 : null);
+    return [{ name: /^nvidia/i.test(m[1]) ? m[1] : `NVIDIA ${m[1]}`, memoryGb: gb(m[2]), usedGb: gb(m[3]), integrated: false }];
+  });
+}
+
+/** Linux: the kernel lists every card and AMD's memory. Names come from vulkaninfo, matched by the card's own ids. */
+async function linuxCards(run, read, list, haveNvidia) {
+  const names = new Map();
+  for (const block of ((await run("vulkaninfo", ["--summary"])) ?? "").split(/^GPU\d+:\s*$/m).slice(1)) {
+    const field = (key) => new RegExp(`^\\s*${key}\\s*=\\s*(.+?)\\s*$`, "m").exec(block)?.[1];
+    names.set(`${field("vendorID")}:${field("deviceID")}`, { name: field("deviceName"), integrated: field("deviceType") === "PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU" });
+  }
+  const cards = [];
+  const unnamed = [];
+  for (const entry of list("/sys/class/drm").filter((n) => /^card\d+$/.test(n)).sort()) {
+    const device = `/sys/class/drm/${entry}/device`;
+    const [vendor, id] = [read(`${device}/vendor`), read(`${device}/device`)];
+    const maker = VENDORS[vendor];
+    if (!maker || (maker === "NVIDIA" && haveNvidia)) continue;
+    const known = maker === "NVIDIA" ? null : names.get(`${vendor}:${id}`);
+    if (!known?.name) {
+      unnamed.push(`${maker} graphics (device ${id})`);
+      continue;
+    }
+    const gb = (file) => positive(Number(read(`${device}/${file}`) ?? NaN) / 2 ** 30);
+    const plain = cleanName(known.name.replace(/\s*\([A-Z][^()]*\)$/, (tail) => (/^\s*\((R|TM|C)\)$/.test(tail) ? tail : "")));
+    cards.push({ name: new RegExp(`^${maker}`, "i").test(plain) ? plain : `${maker} ${plain}`, memoryGb: gb("mem_info_vram_total"), usedGb: gb("mem_info_vram_used"), integrated: known.integrated });
+  }
+  return { cards, unnamed };
+}
+
+/** Windows: the driver's own registry entry holds the full memory size (the usual field stops at 4 GB). */
+const WINDOWS_CARDS = `$k = Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue
+$c = Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -match 'VEN_(1002|8086)' } | ForEach-Object {
+  $n = $_.Name; $m = @($k | Where-Object { $_.DriverDesc -eq $n } | ForEach-Object { $_.'HardwareInformation.qwMemorySize' } | Where-Object { $_ } | Select-Object -Unique)
+  @{ name = $n; bytes = $(if ($m.Count -eq 1) { [string]$m[0] } else { $null }) } }
+$r = (Get-CimInstance Win32_PhysicalMemory | Measure-Object Capacity -Sum).Sum
+@{ cards = @($c); ram = [string]$r } | ConvertTo-Json -Compress -Depth 4`;
 
 /**
- * What this machine says it is, to fill in the hardware on the page, where the person checks it. Null unless there is
- * one answer: a Mac with Apple silicon, or exactly one NVIDIA card. With several cards only the person knows which
- * ones the model was on, and a server on another machine is not this hardware.
+ * What this machine is made of. `cards` holds the ones with a name, `unnamed` the ones that are there without one, and
+ * `ramGb` the memory installed, or null. Nothing here says which card ran the model.
  */
-async function readHardware(base) {
-  if (!["localhost", "127.0.0.1", "[::1]"].includes(new URL(base).hostname)) return null;
-  if (process.platform === "darwin") {
-    const [chip, bytes] = await Promise.all([ask("sysctl", ["-n", "machdep.cpu.brand_string"]), ask("sysctl", ["-n", "hw.memsize"])]);
+export async function readMachine({ platform = process.platform, run = ask, read = readFile, list = listDir, cpu = cpus()[0]?.model ?? "" } = {}) {
+  if (platform === "darwin") {
+    const [chip, bytes] = await Promise.all([run("sysctl", ["-n", "machdep.cpu.brand_string"]), run("sysctl", ["-n", "hw.memsize"])]);
     const name = /^Apple (M\d.*)$/.exec(chip ?? "")?.[1];
-    return name && Number(bytes) > 0 ? `${name} ${Math.round(Number(bytes) / 2 ** 30)}GB` : null;
+    // One memory for everything, so it is the Mac's own size and not a second figure.
+    return { cards: name && Number(bytes) > 0 ? [{ name, memoryGb: Number(bytes) / 2 ** 30, usedGb: null }] : [], unnamed: [], ramGb: null };
   }
-  const cards = (await ask("nvidia-smi", ["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]))?.split(/\r?\n/).filter(Boolean) ?? [];
-  const card = cards.length === 1 ? /^(.+), (\d+)$/.exec(cards[0].trim()) : null;
-  if (!card) return null;
-  const maker = /^nvidia/i.test(card[1]) ? "" : "NVIDIA ";
-  return `${maker}${card[1]} ${Math.round(Number(card[2]) / 1024)}GB`;
+  let ramGb = null;
+  let cards = await nvidiaCards(run);
+  let unnamed = [];
+  if (platform === "linux") {
+    // The kernel's memory blocks add up to what is installed. The usual total is short by what the kernel keeps.
+    const block = parseInt(read("/sys/devices/system/memory/block_size_bytes") ?? "", 16);
+    const online = list("/sys/devices/system/memory").filter((n) => /^memory\d+$/.test(n) && read(`/sys/devices/system/memory/${n}/state`) === "online");
+    ramGb = positive((block * online.length) / 2 ** 30);
+    const found = await linuxCards(run, read, list, cards.length > 0);
+    cards = [...cards, ...found.cards];
+    unnamed = found.unnamed;
+  }
+  if (platform === "win32") {
+    const text = await run("powershell", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_CARDS]);
+    const found = text ? JSON.parse(text) : { cards: [], ram: null };
+    ramGb = positive(Number(found.ram) / 2 ** 30);
+    cards.push(...found.cards.map((c) => ({ name: cleanName(c.name), memoryGb: positive(Number(c.bytes) / 2 ** 30), usedGb: null, integrated: INTEGRATED.test(cleanName(c.name)) })));
+  }
+  const separate = cards.filter((c) => !c.integrated);
+  if (separate.length || !cards.length) return { cards: separate, unnamed, ramGb };
+  // Graphics inside the processor runs from the system's memory, so the processor's name and that memory say what it is.
+  const chip = cleanName(cpu).replace(/ (w\/|with) .*$/i, "").replace(/ \d+-Core Processor$/i, "").trim();
+  return { cards: chip ? [{ name: chip, memoryGb: ramGb, usedGb: null }] : [], unnamed, ramGb };
 }
+
+const cardText = (card) => `${card.name}${card.memoryGb ? ` ${Math.round(card.memoryGb)}GB` : ""}`;
+
+/** The one thing the model can have run on, or null: with several cards, or one that has no name, only the person knows. */
+export const onlyHardware = (machine) => (machine.cards.length === 1 && machine.unnamed.length === 0 ? cardText(machine.cards[0]) : null);
+
+const describeCards = (machine) => [
+  ...machine.cards.map((c) => `${cardText(c)}${c.usedGb ? ` (${round(c.usedGb)} GB in use)` : ""}`),
+  ...machine.unnamed,
+];
+
+/** A server on another machine does not run on this hardware. */
+const isLocal = (base) => ["localhost", "127.0.0.1", "[::1]"].includes(new URL(base).hostname);
+const NO_MACHINE = { cards: [], unnamed: [], ramGb: null };
+
+/**
+ * One answer to "was it on", from the server and the person. The server's word stands, and a person who says the
+ * opposite is told instead of overruled. Undefined means nobody has said.
+ */
+export function settle(option, fromServer, answer) {
+  if (fromServer === null || fromServer === undefined) return answer;
+  const said = fromServer ? "yes" : "no";
+  if (answer !== undefined && answer !== "unsure" && answer !== said) fail(`you said ${option} ${answer}, but the server reports ${said}. Nothing was sent. Leave ${option} out to use the server's answer.`);
+  return said;
+}
+
+/** The setup that goes with a run: what the server said, then what the person said. */
+function setupFields(args, machine, loaded, results) {
+  const drafted = results.some((r) => r.draftedTokens > 0) ? true : loaded.speculative;
+  const speculative = settle("--speculative", drafted, args.speculative);
+  const offload = settle("--offload", loaded.offload, args.offload);
+  return {
+    ...(speculative ? { speculative } : {}),
+    ...(offload ? { offload } : {}),
+    // Given hardware may be another machine's, and then this one's memory is not its.
+    ...(machine.ramGb && !args.hardware ? { system_ram: `${Math.round(machine.ramGb)} GB` } : {}),
+  };
+}
+
+const NEEDS = {
+  speculative: "--speculative yes|no|unsure (was a draft model, MTP or other speculative decoding on?)",
+  offload: "--offload yes|no|unsure (was part of the model in system RAM or on the CPU? On a Mac, no unless layers were kept on the CPU)",
+};
+const missingAnswers = (setup) => Object.keys(NEEDS).filter((k) => !setup[k]);
 
 /** The page that sends this run. Everything is after the #, so opening it tells the site nothing. */
 function sendUrl(site, fields) {
@@ -462,9 +665,11 @@ function openInBrowser(url) {
   child.unref();
 }
 
-async function offerToSend(args, base, fields) {
-  const hardware = args.hardware ?? (await readHardware(base));
-  const url = sendUrl(args.site, { ...fields, ...(hardware ? { hardware } : {}) });
+async function offerToSend(args, fields, machine) {
+  const hardware = args.hardware ?? onlyHardware(machine);
+  // More than one thing it could have run on: the page lists them and the person picks.
+  const cards = hardware ? [] : machine.cards.map((c) => ({ name: cardText(c), ...(c.usedGb ? { used_gb: round(c.usedGb) } : {}) }));
+  const url = sendUrl(args.site, { ...fields, ...(hardware ? { hardware } : {}), ...(cards.length ? { cards } : {}) });
   console.log(`\nNothing was sent. To add this run to llamaperf, open this link, check it and press Send:\n\n${url}\n`);
   if (!process.stdin.isTTY || !process.stdout.isTTY) return;
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -489,7 +694,7 @@ async function submit(args, fields) {
       method: "tools/call",
       params: {
         name: "submit_benchmark",
-        arguments: { ...fields, hardware: args.hardware },
+        arguments: fields,
       },
     }),
     silenceMs: 5 * 60 * 1000,
@@ -515,7 +720,6 @@ async function main() {
   if (args.version) return void console.log(VERSION);
   if (args.submit) {
     // Check what a submission needs before spending minutes measuring.
-    if (!args.hardware) fail('--submit needs --hardware, for example --hardware "NVIDIA RTX 4090 24GB". ');
     const key = process.env.LLAMAPERF_KEY;
     // Set but blank is a key that went missing (an empty CI secret), not a choice to send without an account.
     if (key !== undefined && !key.trim()) fail("LLAMAPERF_KEY is set but empty. Give it your agent key, or unset it to send without an account.");
@@ -536,6 +740,20 @@ async function main() {
     model = ids[0];
   }
   const server = await describeServer(base, headers);
+  const machine = isLocal(base) ? await readMachine() : NO_MACHINE;
+  if (args.submit) {
+    const hardware = args.hardware ?? onlyHardware(machine);
+    const missing = missingAnswers(setupFields(args, machine, await describeLoaded(base, headers, server, model), []))
+      .filter((k) => !(k === "offload" && server?.engine === "Ollama")); // Ollama says once the model is loaded
+    const needs = missing.map((k) => NEEDS[k]);
+    if (!hardware) {
+      const seen = describeCards(machine);
+      needs.unshift(`--hardware, for example --hardware "NVIDIA RTX 4090 24GB"${seen.length ? `. This machine has: ${seen.join("; ")}. Name the ones that ran the model` : ""}`);
+    }
+    if (needs.length) fail(`--submit needs to know how the model ran. Add:\n  ${needs.join("\n  ")}`);
+    if (!args.hardware) console.error(`Hardware read from this machine: ${hardware}. If the model runs on something else, stop and pass --hardware.`);
+    args.sendHardware = hardware;
+  }
 
   const log = (m) => (args.json ? null : console.error(m));
   const results = [];
@@ -563,7 +781,10 @@ async function main() {
 
   const workload = describeWorkload(args);
   const name = reportName(model);
-  const ctx = { endpoint: base, model: name, server, workload, maxTokens: args.maxTokens, warmup: args.warmup, runs: args.runs };
+  // Asked after the runs, because some servers load a model on its first request.
+  const loaded = await describeLoaded(base, headers, server, model);
+  if (server && !server.contextTokens) server.contextTokens = loaded.contextTokens;
+  const ctx = { endpoint: base, model: name, server, loaded, workload, maxTokens: args.maxTokens, warmup: args.warmup, runs: args.runs };
   const report = formatReport(ctx, results, failures);
 
   const longTokens = median(results.map((r) => r.promptTokens));
@@ -579,6 +800,7 @@ async function main() {
           endpoint: base,
           model: name,
           server,
+          loaded: { quant: loaded.quant, parameters: loaded.parameters, bytes: loaded.bytes, speculative: loaded.speculative, speculativeMethod: loaded.method, offload: loaded.offload },
           workload: workload.name,
           promptWords: args.promptWords,
           maxTokens: args.maxTokens,
@@ -598,14 +820,22 @@ async function main() {
     console.log(report);
     if (depthReport) console.log(`\n${depthReport}`);
   }
-  const fields = reportFields(args, name, depthReport ? `${report}\n\n${depthReport}` : report, server);
+  if (args.json && !args.submit) {
+    if (failures.length || depths.some((d) => d.failures.length)) process.exitCode = 2;
+    return;
+  }
+  const setup = setupFields(args, machine, loaded, results);
+  const fields = { ...reportFields(args, name, depthReport ? `${report}\n\n${depthReport}` : report, server), ...setup };
   if (args.submit) {
+    const missing = missingAnswers(setup);
+    if (missing.length) fail(`not sent: the server didn't say either. Run it again with ${missing.map((k) => NEEDS[k]).join(" and ")}.`);
     log("\nsending to llamaperf...");
-    console.log(`\n${await submit(args, fields)}`);
-  } else if (!args.json) {
-    await offerToSend(args, base, fields);
+    console.log(`\n${await submit(args, { ...fields, hardware: args.sendHardware })}`);
+  } else {
+    await offerToSend(args, fields, isLocal(base) ? await readMachine() : NO_MACHINE); // again, for the memory in use now
   }
   if (failures.length || depths.some((d) => d.failures.length)) process.exitCode = 2;
 }
 
-main().catch((e) => fail(e.message));
+// Run as a command (npm starts it through a link), not when a test imports it.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch((e) => fail(e.message));
